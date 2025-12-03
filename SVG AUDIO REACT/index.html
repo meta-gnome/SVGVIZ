@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3 Channel 3D Audio Visualizer</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #050505;
+            color: white;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+
+        /* Hidden file inputs */
+        input[type="file"] {
+            display: none;
+        }
+
+        /* Loader overlay */
+        #loader {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 18px;
+            color: #00ff88;
+            display: none;
+            z-index: 200;
+            pointer-events: none;
+            background: rgba(0, 0, 0, 0.8);
+            padding: 20px;
+            border-radius: 10px;
+            border: 1px solid #00ff88;
+            box-shadow: 0 0 20px rgba(0, 255, 136, 0.2);
+            text-transform: uppercase;
+            letter-spacing: 2px;
+        }
+    </style>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+
+<body>
+
+    <div id="loader">Loading Model...</div>
+
+    <!-- Hidden Inputs for logic -->
+    <input type="file" id="audioInput" accept="audio/*">
+    <input type="file" id="modelInput_bass" accept=".glb,.gltf">
+    <input type="file" id="modelInput_mid" accept=".glb,.gltf">
+    <input type="file" id="modelInput_high" accept=".glb,.gltf">
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+        // --- GLOBAL VARIABLES ---
+        let scene, camera, renderer, composer, controls, analyser, dataArray, audioContext, audioSource, audioElement;
+
+        // Models container
+        const models = {
+            bass: { mesh: null, mixer: null, type: 'bass' },
+            mid: { mesh: null, mixer: null, type: 'mid' },
+            high: { mesh: null, mixer: null, type: 'high' }
+        };
+
+        let clock = new THREE.Clock();
+
+        // Configuration Parameters
+        const params = {
+            // Layout
+            spread: 0.0,
+
+            // Audio
+            smoothing: 0.85,
+            bassSens: 1.5,
+            midSens: 1.2,
+            highSens: 1.5,
+
+            // Visuals
+            rotSpeed: 0.002,
+            baseScale: 1.0,
+            wireframe: false,
+            colorCycle: true,
+            autoRotate: false,
+
+            // Bloom
+            bloomStrength: 1.2,
+            bloomRadius: 0.5,
+            bloomThreshold: 0.1,
+
+            // Reactions
+            reactScale: true,
+            scaleSens: 0.5,      // Added scale sensitivity
+            reactRotation: false,
+            rotateSens: 0.05,    // Added rotation sensitivity
+            reactEmissive: true,
+            glowSens: 3.0        // Added glow sensitivity
+        };
+
+        // API Object to bind GUI buttons to functions
+        const api = {
+            uploadAudio: () => document.getElementById('audioInput').click(),
+            playPause: () => togglePlay(),
+            uploadBass: () => document.getElementById('modelInput_bass').click(),
+            uploadMid: () => document.getElementById('modelInput_mid').click(),
+            uploadHigh: () => document.getElementById('modelInput_high').click()
+        };
+
+        init();
+        animate();
+
+        function init() {
+            // 1. SCENE
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x050505, 0.02);
+            scene.background = new THREE.Color(0x050505);
+
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.set(0, 2, 8);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            document.body.appendChild(renderer.domElement);
+
+            // 2. LIGHTING
+            const ambientLight = new THREE.AmbientLight(0x404040, 5);
+            scene.add(ambientLight);
+
+            const dirLight = new THREE.DirectionalLight(0xffffff, 2);
+            dirLight.position.set(5, 10, 7);
+            scene.add(dirLight);
+
+            // Colored lights for atmosphere
+            const p1 = new THREE.PointLight(0xff3366, 2, 20); // Bass color
+            p1.position.set(-5, 0, 0);
+            scene.add(p1);
+
+            const p2 = new THREE.PointLight(0x00ccff, 2, 20); // High color
+            p2.position.set(5, 0, 0);
+            scene.add(p2);
+
+            // 3. POST PROCESSING
+            const renderScene = new RenderPass(scene, camera);
+            const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloomPass.threshold = params.bloomThreshold;
+            bloomPass.strength = params.bloomStrength;
+            bloomPass.radius = params.bloomRadius;
+
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            // 4. CONTROLS
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+
+            // 5. DEFAULT OBJECTS
+            createDefaultMeshes();
+
+            // 6. AUDIO
+            setupAudio();
+
+            // 7. GUI
+            setupGUI(bloomPass);
+
+            // 8. EVENTS
+            window.addEventListener('resize', onWindowResize);
+            document.getElementById('audioInput').addEventListener('change', loadAudioFile);
+
+            // Model Loader Events
+            ['bass', 'mid', 'high'].forEach(type => {
+                document.getElementById(`modelInput_${type}`).addEventListener('change', (e) => loadModelFile(e, type));
+            });
+        }
+
+        function createDefaultMeshes() {
+            // Bass: Icosahedron (Large, rough)
+            const matBass = new THREE.MeshStandardMaterial({
+                color: 0xff3366, wireframe: params.wireframe, roughness: 0.2, metalness: 0.8
+            });
+            models.bass.mesh = new THREE.Mesh(new THREE.IcosahedronGeometry(1.2, 1), matBass);
+            scene.add(models.bass.mesh);
+
+            // Mid: Octahedron (Medium)
+            const matMid = new THREE.MeshStandardMaterial({
+                color: 0x00ff88, wireframe: params.wireframe, roughness: 0.2, metalness: 0.8
+            });
+            models.mid.mesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.8, 0), matMid);
+            scene.add(models.mid.mesh);
+
+            // High: Tetrahedron (Small, sharp)
+            const matHigh = new THREE.MeshStandardMaterial({
+                color: 0x00ccff, wireframe: params.wireframe, roughness: 0.2, metalness: 0.8
+            });
+            models.high.mesh = new THREE.Mesh(new THREE.TetrahedronGeometry(0.5, 0), matHigh);
+            scene.add(models.high.mesh);
+        }
+
+        function setupAudio() {
+            audioElement = new Audio();
+            const AudioContext = window.AudioContext || window.webkitAudioContext;
+            audioContext = new AudioContext();
+
+            audioSource = audioContext.createMediaElementSource(audioElement);
+            analyser = audioContext.createAnalyser();
+
+            audioSource.connect(analyser);
+            analyser.connect(audioContext.destination);
+
+            analyser.fftSize = 1024;
+            dataArray = new Uint8Array(analyser.frequencyBinCount);
+        }
+
+        function loadAudioFile(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+            const url = URL.createObjectURL(file);
+            audioElement.src = url;
+            if (audioContext.state === 'suspended') audioContext.resume();
+            audioElement.play();
+        }
+
+        function togglePlay() {
+            if (!audioElement.src) {
+                alert("Please upload an audio file first using the controls on the right!");
+                return;
+            }
+            if (audioContext.state === 'suspended') audioContext.resume();
+
+            if (audioElement.paused) {
+                audioElement.play();
+            } else {
+                audioElement.pause();
+            }
+        }
+
+        function loadModelFile(event, type) {
+            const file = event.target.files[0];
+            if (!file) return;
+
+            const loaderEl = document.getElementById('loader');
+            loaderEl.style.display = 'block';
+            loaderEl.innerText = `Loading ${type} model...`;
+
+            const url = URL.createObjectURL(file);
+            const loader = new GLTFLoader();
+
+            loader.load(url, (gltf) => {
+                // Remove old model
+                if (models[type].mesh) scene.remove(models[type].mesh);
+
+                const root = gltf.scene;
+
+                // Normalize logic
+                const box = new THREE.Box3().setFromObject(root);
+                const size = box.getSize(new THREE.Vector3());
+                const center = box.getCenter(new THREE.Vector3());
+
+                // Center geometry
+                root.position.sub(center);
+
+                // Scale based on type (Bass usually bigger, Highs smaller)
+                const maxDim = Math.max(size.x, size.y, size.z);
+                let targetSize = 1.0;
+                if (type === 'bass') targetSize = 2.0;
+                if (type === 'mid') targetSize = 1.2;
+                if (type === 'high') targetSize = 0.6;
+
+                const scale = targetSize / maxDim;
+                root.scale.set(scale, scale, scale);
+
+                // Material fix
+                root.traverse((child) => {
+                    if (child.isMesh) {
+                        child.castShadow = true;
+                        child.receiveShadow = true;
+                        child.material.wireframe = params.wireframe;
+                        if (!child.material.emissive) child.material.emissive = new THREE.Color(0x000000);
+
+                        // Assign default slot colors if model has no texture
+                        if (!child.material.map) {
+                            if (type === 'bass') child.material.color.setHex(0xff3366);
+                            if (type === 'mid') child.material.color.setHex(0x00ff88);
+                            if (type === 'high') child.material.color.setHex(0x00ccff);
+                        }
+                    }
+                });
+
+                // Animations
+                if (gltf.animations && gltf.animations.length) {
+                    models[type].mixer = new THREE.AnimationMixer(root);
+                    gltf.animations.forEach(clip => models[type].mixer.clipAction(clip).play());
+                } else {
+                    models[type].mixer = null;
+                }
+
+                scene.add(root);
+                models[type].mesh = root;
+                loaderEl.style.display = 'none';
+
+            }, undefined, (err) => {
+                console.error(err);
+                loaderEl.innerText = "Error loading model";
+                loaderEl.style.display = 'none';
+            });
+        }
+
+        function setupGUI(bloomPass) {
+            const gui = new GUI({ title: 'Visualizer Studio' });
+
+            // --- NEW MANAGER FOLDER (Replaces HTML UI) ---
+            const folderManager = gui.addFolder('📁 Files & Playback');
+            folderManager.add(api, 'uploadAudio').name('🎵 Upload Audio (MP3/WAV)');
+            folderManager.add(api, 'playPause').name('▶ Play / Pause');
+
+            // Sub-folder for Model Slots
+            const folderSlots = folderManager.addFolder('📦 Upload Models');
+            folderSlots.add(api, 'uploadBass').name('Low Freq (Bass) Model');
+            folderSlots.add(api, 'uploadMid').name('Mid Freq Model');
+            folderSlots.add(api, 'uploadHigh').name('High Freq (Treble) Model');
+
+            // --- EXISTING CONTROLS ---
+            const folderLayout = gui.addFolder('📐 Layout');
+            folderLayout.add(params, 'spread', 0, 5).name('Separation').onChange(updatePositions);
+
+            const folderAudio = gui.addFolder('🎚️ Frequency Gains');
+            folderAudio.add(params, 'bassSens', 0, 3).name('Low Gain');
+            folderAudio.add(params, 'midSens', 0, 3).name('Mid Gain');
+            folderAudio.add(params, 'highSens', 0, 3).name('High Gain');
+            folderAudio.add(params, 'smoothing', 0, 0.99).name('Smoothness').onChange(v => analyser.smoothingTimeConstant = v);
+
+            const folderVis = gui.addFolder('🎨 Style');
+            folderVis.add(params, 'baseScale', 0.1, 3).name('Base Size');
+            folderVis.add(params, 'autoRotate').name('Auto Rotate (Idle)');
+            folderVis.add(params, 'rotSpeed', 0.0, 0.1).name('Rotation Speed');
+            folderVis.add(params, 'wireframe').onChange(v => {
+                ['bass', 'mid', 'high'].forEach(t => {
+                    if (models[t].mesh) models[t].mesh.traverse(c => { if (c.isMesh) c.material.wireframe = v; });
+                });
+            });
+            folderVis.add(params, 'colorCycle').name('Rainbow Mode');
+
+            const folderBloom = gui.addFolder('✨ Bloom Effects');
+            folderBloom.add(params, 'bloomStrength', 0, 3).onChange(v => bloomPass.strength = v);
+            folderBloom.add(params, 'bloomThreshold', 0, 1).onChange(v => bloomPass.threshold = v);
+            folderBloom.add(params, 'bloomRadius', 0, 1).onChange(v => bloomPass.radius = v);
+
+            const folderReact = gui.addFolder('⚡ Reactivity Routing');
+
+            // Scale
+            folderReact.add(params, 'reactScale').name('Scale to Beat');
+            folderReact.add(params, 'scaleSens', 0, 5).name('Scale Strength');
+
+            // Rotate
+            folderReact.add(params, 'reactRotation').name('Rotate to Beat');
+            folderReact.add(params, 'rotateSens', 0, 0.5).name('Rotate Strength');
+
+            // Glow
+            folderReact.add(params, 'reactEmissive').name('Glow to Beat');
+            folderReact.add(params, 'glowSens', 0, 10).name('Glow Strength');
+
+            // Default open state
+            folderManager.open();
+            folderSlots.open();
+        }
+
+        function updatePositions() {
+            // Recalculate positions based on spread
+            // Bass (Left/Center), Mid (Center), High (Right/Center)
+            if (models.bass.mesh) models.bass.mesh.position.x = -params.spread;
+            if (models.mid.mesh) models.mid.mesh.position.x = 0;
+            if (models.high.mesh) models.high.mesh.position.x = params.spread;
+        }
+
+        function getAverageFrequency(data, low, high) {
+            let sum = 0;
+            const count = high - low + 1;
+            for (let i = low; i <= high; i++) {
+                sum += data[i];
+            }
+            return sum / count;
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = clock.getDelta();
+
+            // Update Mixers
+            Object.values(models).forEach(m => {
+                if (m.mixer) m.mixer.update(delta);
+            });
+
+            // Audio Analysis
+            analyser.getByteFrequencyData(dataArray);
+
+            // Frequency Bands (0-255)
+            const bass = getAverageFrequency(dataArray, 0, 8) / 255;
+            const mid = getAverageFrequency(dataArray, 12, 100) / 255;
+            const treble = getAverageFrequency(dataArray, 101, 250) / 255;
+
+            // Apply to models
+            applyReactivity('bass', bass, params.bassSens);
+            applyReactivity('mid', mid, params.midSens);
+            applyReactivity('high', treble, params.highSens);
+
+            // Ensure positions are strictly maintained (fixes drift)
+            updatePositions();
+
+            controls.update();
+            composer.render();
+        }
+
+        function applyReactivity(type, value, sensitivity) {
+            const model = models[type].mesh;
+            if (!model) return;
+
+            // 1. Scale
+            if (params.reactScale) {
+                // Determine base size relative to others
+                let sizeMult = 1.0;
+                if (type === 'bass') sizeMult = 1.5;
+                if (type === 'high') sizeMult = 0.5;
+
+                // Use the new scaleSens parameter instead of hardcoded 0.5
+                const audioScale = 1 + (value * sensitivity * params.scaleSens);
+                const targetScale = params.baseScale * sizeMult * audioScale;
+
+                const current = model.scale.x;
+                const smooth = THREE.MathUtils.lerp(current, targetScale, 0.2);
+                model.scale.set(smooth, smooth, smooth);
+            }
+
+            // 2. Rotation
+            if (params.autoRotate) {
+                model.rotation.y += params.rotSpeed;
+                // Add unique rotation axis for each type for variety
+                if (type === 'mid') model.rotation.x -= params.rotSpeed * 0.5;
+                if (type === 'high') model.rotation.z += params.rotSpeed * 2;
+            }
+
+            if (params.reactRotation) {
+                // Use the new rotateSens parameter instead of hardcoded 0.05
+                model.rotation.x += value * sensitivity * params.rotateSens;
+                model.rotation.z += value * sensitivity * params.rotateSens;
+            }
+
+            // 3. Emissive / Color
+            if (params.reactEmissive) {
+                model.traverse(child => {
+                    if (child.isMesh && child.material) {
+                        const emit = value * sensitivity;
+                        // Use the new glowSens parameter instead of hardcoded 3
+                        child.material.emissiveIntensity = emit * params.glowSens;
+
+                        if (params.colorCycle) {
+                            const time = Date.now() * 0.001;
+                            // Offset hues so they don't all look the same
+                            let offset = 0;
+                            if (type === 'mid') offset = 0.33;
+                            if (type === 'high') offset = 0.66;
+
+                            const hue = (time * 0.1 + offset + value * 0.2) % 1;
+                            child.material.emissive.setHSL(hue, 1, 0.5);
+                        } else {
+                            // Default slot colors for glow
+                            if (type === 'bass') child.material.emissive.setHex(0xff3366);
+                            if (type === 'mid') child.material.emissive.setHex(0x00ff88);
+                            if (type === 'high') child.material.emissive.setHex(0x00ccff);
+                        }
+                    }
+                });
+            }
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+
+</html>
